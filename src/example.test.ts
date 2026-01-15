@@ -1,8 +1,45 @@
-import { Entity, MikroORM, PrimaryKey, Property } from '@mikro-orm/sqlite';
+import {
+  Embeddable,
+  Embedded,
+  Entity,
+  Filter,
+  LoadStrategy,
+  MikroORM,
+  PostgreSqlDriver,
+  PrimaryKey,
+  Property,
+} from "@mikro-orm/postgresql";
 
+@Embeddable()
+export class ValidRange {
+  @Property({ columnType: "timestamptz" })
+  validBegin: Date;
+
+  @Property({ nullable: true, columnType: "timestamptz" })
+  validEnd: Date | null;
+
+  constructor(validBegin: Date, validEnd: Date | null) {
+    this.validBegin = validBegin;
+    this.validEnd = validEnd;
+  }
+}
+
+@Filter({
+  name: "validAt",
+  cond: async ({ timestamp }) => {
+    return {
+      validRange: {
+        validBegin: { $lte: timestamp },
+      },
+      $or: [
+        { validRange: { validEnd: { $exists: false } } },
+        { validRange: { validEnd: { $gt: timestamp } } },
+      ],
+    };
+  },
+})
 @Entity()
 class User {
-
   @PrimaryKey()
   id!: number;
 
@@ -12,21 +49,34 @@ class User {
   @Property({ unique: true })
   email: string;
 
-  constructor(name: string, email: string) {
+  @Embedded()
+  validRange: ValidRange;
+
+  constructor(
+    name: string,
+    email: string,
+    validRange: { validBegin: Date; validEnd: Date | null }
+  ) {
     this.name = name;
     this.email = email;
+    this.validRange = validRange;
   }
-
 }
 
 let orm: MikroORM;
 
 beforeAll(async () => {
   orm = await MikroORM.init({
-    dbName: ':memory:',
-    entities: [User],
-    debug: ['query', 'query-params'],
-    allowGlobalContext: true, // only for testing
+    driver: PostgreSqlDriver,
+    host: "localhost",
+    port: 5432,
+    user: "mikroorm",
+    password: "mikroorm",
+    dbName: "mikroorm",
+    entities: [User, ValidRange],
+    loadStrategy: LoadStrategy.JOINED,
+    persistOnCreate: false,
+    debug: ["query", "query-params"],
   });
   await orm.schema.refreshDatabase();
 });
@@ -35,17 +85,48 @@ afterAll(async () => {
   await orm.close(true);
 });
 
-test('basic CRUD example', async () => {
-  orm.em.create(User, { name: 'Foo', email: 'foo' });
-  await orm.em.flush();
-  orm.em.clear();
+test("Lookup by id and filter - invalid results", async () => {
+  const emSetup = orm.em.fork();
+  const user = emSetup.create(User, {
+    name: "Foo",
+    email: "foo",
+    validRange: {
+      validBegin: "2026-01-01T00:00:00Z",
+      validEnd: "2026-02-01T00:00:00Z",
+    },
+  });
+  await emSetup.persist(user).flush();
+  await emSetup.flush();
+  const id = user.id;
 
-  const user = await orm.em.findOneOrFail(User, { email: 'foo' });
-  expect(user.name).toBe('Foo');
-  user.name = 'Bar';
-  orm.em.remove(user);
-  await orm.em.flush();
+  const em = orm.em.fork();
 
-  const count = await orm.em.count(User, { email: 'foo' });
-  expect(count).toBe(0);
+  const invalidDate = new Date("2026-02-10T00:00:00Z");
+  const validDate = new Date("2026-01-15T00:00:00Z");
+
+  // returns nothing as filter does not match
+  const userFoo1 = await em.findOne(
+    User,
+    { id },
+    { filters: { validAt: { timestamp: invalidDate } } }
+  );
+  expect(userFoo1).toBeNull();
+
+  // returns something as filter matches
+  const userFoo2 = await em.findOne(
+    User,
+    { id },
+    {
+      filters: { validAt: { timestamp: validDate } },
+    }
+  );
+  expect(userFoo2).not.toBeNull();
+
+  // FAILS - should return nothing as filter does not match
+  const userFoo3 = await em.findOne(
+    User,
+    { id },
+    { filters: { validAt: { timestamp: invalidDate } } }
+  );
+  expect(userFoo3).toBeNull();
 });
